@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title>BLEカメラ操縦</title>
+<style>
+  :root { --accent: #3ecf9f; --ink: #eaf3ef; --glass: rgba(10,16,14,.55); --line: rgba(255,255,255,.28); }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #000; color: var(--ink); overflow: hidden;
+    font: 15px/1.4 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif;
+    overscroll-behavior: none; touch-action: none; -webkit-user-select: none; user-select: none; }
+
+  /* 映像: 画面全体 */
+  #img { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; display: none; }
+  body.fill #img { object-fit: cover; }
+  #empty { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; color: #9bb; padding: 24px; }
+
+  /* 上部バー */
+  #bar { position: fixed; top: 0; left: 0; right: 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+    padding: max(8px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) 8px max(10px, env(safe-area-inset-left));
+    background: linear-gradient(#000a, #0000); z-index: 5; }
+  button { font: inherit; color: var(--ink); background: var(--glass); border: 1px solid var(--line);
+    border-radius: 999px; padding: 6px 14px; backdrop-filter: blur(6px); }
+  button:focus-visible, input:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  #connect { background: var(--accent); color: #06231a; border-color: var(--accent); font-weight: 700; }
+  #status { font-size: 13px; color: #cfe; text-shadow: 0 1px 3px #000; flex: 1 1 120px; min-width: 0; }
+  #fps { font-size: 12px; color: #cfe; text-shadow: 0 1px 3px #000; }
+  .spd { display: flex; align-items: center; gap: 6px; font-size: 12px; background: var(--glass); border: 1px solid var(--line);
+    border-radius: 999px; padding: 4px 12px; }
+  .spd input { width: 90px; accent-color: var(--accent); }
+
+  /* スティック */
+  .stick { position: fixed; bottom: max(20px, env(safe-area-inset-bottom)); width: 150px; height: 150px; border-radius: 50%;
+    background: var(--glass); border: 2px solid var(--line); z-index: 4; touch-action: none; }
+  .stick.vert { width: 76px; border-radius: 38px; }
+  #stickL { left: max(28px, env(safe-area-inset-left)); }
+  #stickR { right: max(28px, env(safe-area-inset-right)); }
+  .knob { position: absolute; left: 50%; top: 50%; width: 64px; height: 64px; margin: -32px 0 0 -32px; border-radius: 50%;
+    background: rgba(62,207,159,.85); border: 2px solid #eafff6; box-shadow: 0 2px 8px #0008; pointer-events: none; }
+  .tag { position: absolute; top: -22px; left: 0; right: 0; text-align: center; font-size: 12px; color: #cfe; text-shadow: 0 1px 3px #000; }
+  body.single #stickR { display: none; }
+
+  /* 縦向きの案内 */
+  #rotate { position: fixed; inset: 0; display: none; place-items: center; text-align: center; background: #000e; z-index: 20; padding: 24px; }
+  @media (orientation: portrait) { #rotate { display: grid; } }
+</style>
+</head>
+<body>
+  <div id="empty">未接続です。左上の「接続」を押してカメラに接続してください。</div>
+  <img id="img" alt="カメラ映像">
+
+  <div id="bar">
+    <button id="connect">接続</button>
+    <span id="status" role="status">待機中</span>
+    <span id="fps"></span>
+    <label class="spd">強さ <input type="range" id="speed" min="8" max="63" value="40"><span id="speedText">40</span></label>
+    <button id="mode" title="操作方法を切り替え">2本スティック</button>
+    <button id="fit" title="映像の表示方法">全体表示</button>
+    <button id="full" title="全画面">全画面</button>
+  </div>
+
+  <div class="stick vert" id="stickL"><div class="tag">左モーター</div><div class="knob"></div></div>
+  <div class="stick vert" id="stickR"><div class="tag">右モーター</div><div class="knob"></div></div>
+
+  <div id="rotate">スマホを横向きにしてください</div>
+
+<script>
+const SERVICE = "7e1d0001-5a3c-4c0e-9b6a-2f3d4a5b6c7d";
+const CAM     = "7e1d0002-5a3c-4c0e-9b6a-2f3d4a5b6c7d";
+const CTRL    = "7e1d0003-5a3c-4c0e-9b6a-2f3d4a5b6c7d";
+
+const $ = id => document.getElementById(id);
+const img = $("img"), empty = $("empty"), statusEl = $("status"), fpsEl = $("fps");
+
+let device = null, ctrlChar = null, timer = null, writing = false;
+let buf = null, expected = 0, got = 0, lastUrl = null, frames = 0, fpsStart = performance.now();
+let single = false;   // false: 2本スティック(左右個別) / true: 1本スティック(前後+旋回)
+
+// ---------- スティック ----------
+// 値は -1〜1。2本モードは縦のみ、1本モードは左スティックが全方向。
+const sticks = {
+  L: { el: $("stickL"), x: 0, y: 0, id: null },
+  R: { el: $("stickR"), x: 0, y: 0, id: null }
+};
+
+function setupStick(s) {
+  const knob = s.el.querySelector(".knob");
+  const draw = () => {
+    const r = s.el.clientWidth / 2, rh = s.el.clientHeight / 2;
+    const maxX = single || !s.el.classList.contains("vert") ? r - 32 : 0;
+    const maxY = rh - 32;
+    knob.style.transform = `translate(${s.x * maxX}px, ${-s.y * maxY}px)`;
+  };
+  const update = e => {
+    const b = s.el.getBoundingClientRect();
+    const cx = b.left + b.width / 2, cy = b.top + b.height / 2;
+    const maxX = (b.width / 2) - 32, maxY = (b.height / 2) - 32;
+    let x = single ? (e.clientX - cx) / maxX : 0;
+    let y = -(e.clientY - cy) / maxY;
+    if (single) { const m = Math.hypot(x, y); if (m > 1) { x /= m; y /= m; } }
+    s.x = Math.max(-1, Math.min(1, x)); s.y = Math.max(-1, Math.min(1, y));
+    draw();
+  };
+  s.el.addEventListener("pointerdown", e => { e.preventDefault(); s.id = e.pointerId; s.el.setPointerCapture(e.pointerId); update(e); });
+  s.el.addEventListener("pointermove", e => { if (e.pointerId === s.id) update(e); });
+  const end = e => { if (e.pointerId !== s.id) return; s.id = null; s.x = 0; s.y = 0; draw(); };
+  s.el.addEventListener("pointerup", end);
+  s.el.addEventListener("pointercancel", end);
+  s.draw = draw;
+}
+setupStick(sticks.L); setupStick(sticks.R);
+
+function applyMode() {
+  document.body.classList.toggle("single", single);
+  sticks.L.el.classList.toggle("vert", !single);
+  sticks.L.el.querySelector(".tag").textContent = single ? "前後 / 旋回" : "左モーター";
+  $("mode").textContent = single ? "1本スティック" : "2本スティック";
+  sticks.L.x = sticks.L.y = sticks.R.x = sticks.R.y = 0;
+  sticks.L.draw(); sticks.R.draw();
+}
+$("mode").addEventListener("click", () => { single = !single; applyMode(); });
+applyMode();
+
+const dz = v => Math.abs(v) < 0.12 ? 0 : v;   // 中央付近の誤動作を防ぐ
+
+function currentOutput() {
+  const max = +$("speed").value;
+  let l, r;
+  if (single) {
+    const y = dz(sticks.L.y), x = dz(sticks.L.x);
+    l = y + x; r = y - x;
+    const m = Math.max(1, Math.abs(l), Math.abs(r)); l /= m; r /= m;
+  } else {
+    l = dz(sticks.L.y); r = dz(sticks.R.y);
+  }
+  return [Math.round(l * max), Math.round(r * max)];
+}
+
+// ---------- 通信 ----------
+function setStatus(t) { statusEl.textContent = t; }
+
+async function sendCtrl() {
+  if (!ctrlChar || writing) return;
+  writing = true;
+  try { await ctrlChar.writeValueWithoutResponse(new Int8Array(currentOutput())); } catch (_) {}
+  writing = false;
+}
+
+function onCam(e) {
+  const dv = e.target.value, type = dv.getUint8(0);
+  if (type === 1) {
+    expected = dv.getUint32(1, true); buf = new Uint8Array(expected); got = 0;
+  } else if (type === 2 && buf) {
+    const n = Math.min(dv.byteLength - 1, expected - got);
+    buf.set(new Uint8Array(dv.buffer, dv.byteOffset + 1, n), got);
+    got += n;
+    if (got >= expected) {
+      const url = URL.createObjectURL(new Blob([buf], { type: "image/jpeg" }));
+      img.onload = () => { if (lastUrl) URL.revokeObjectURL(lastUrl); lastUrl = url; };
+      img.src = url; img.style.display = "block"; empty.style.display = "none"; buf = null;
+      frames++;
+      const now = performance.now();
+      if (now - fpsStart > 2000) { fpsEl.textContent = (frames * 1000 / (now - fpsStart)).toFixed(1) + " fps"; frames = 0; fpsStart = now; }
+    }
+  }
+}
+
+async function enterFullscreen() {
+  try {
+    if (!document.fullscreenElement) await document.documentElement.requestFullscreen();
+    if (screen.orientation && screen.orientation.lock) await screen.orientation.lock("landscape");
+  } catch (_) { /* 非対応でも続行 */ }
+}
+
+async function connect() {
+  if (!navigator.bluetooth) {
+    setStatus("非対応ブラウザです。Android版ChromeかiPhoneのBluefyで開いてください");
+    return;
+  }
+  try {
+    setStatus("探しています…");
+    device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: "XIAO-CAM" }], optionalServices: [SERVICE] });
+    device.addEventListener("gattserverdisconnected", onDisconnected);
+    setStatus("接続中…");
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE);
+    ctrlChar = await svc.getCharacteristic(CTRL);
+    const cam = await svc.getCharacteristic(CAM);
+    cam.addEventListener("characteristicvaluechanged", onCam);
+    await cam.startNotifications();
+    timer = setInterval(sendCtrl, 100);
+    $("connect").textContent = "切断";
+    setStatus("接続済み");
+    enterFullscreen();
+  } catch (err) { setStatus("失敗: " + err.message); }
+}
+
+function onDisconnected() {
+  clearInterval(timer); ctrlChar = null;
+  $("connect").textContent = "接続"; img.style.display = "none"; fpsEl.textContent = "";
+  empty.style.display = "grid"; empty.textContent = "切断されました。";
+  setStatus("切断されました");
+}
+
+$("connect").addEventListener("click", () => { if (device && device.gatt.connected) device.gatt.disconnect(); else connect(); });
+$("speed").addEventListener("input", e => { $("speedText").textContent = e.target.value; });
+$("fit").addEventListener("click", () => {
+  document.body.classList.toggle("fill");
+  $("fit").textContent = document.body.classList.contains("fill") ? "拡大表示" : "全体表示";
+});
+$("full").addEventListener("click", () => {
+  if (document.fullscreenElement) document.exitFullscreen(); else enterFullscreen();
+});
+// 画面が隠れたら安全のため停止指令
+document.addEventListener("visibilitychange", () => { sticks.L.x = sticks.L.y = sticks.R.x = sticks.R.y = 0; sticks.L.draw(); sticks.R.draw(); });
+</script>
+</body>
+</html>
